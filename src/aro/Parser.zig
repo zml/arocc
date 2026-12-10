@@ -4621,7 +4621,7 @@ fn initializerItem(p: *Parser, il: *InitList, init_qt: QualType, l_brace: TokenI
     while (true) : (seen_any = true) {
         errdefer p.skipTo(.r_brace);
 
-        const designated = try p.designation(il, init_qt, &index_list);
+        const designated = try p.designation(init_qt, &index_list);
         if (!designated and init_qt.hasAttribute(&p.tree, .designated_init)) {
             try p.err(p.tok_i, .designated_init_needed, .{});
         }
@@ -4629,9 +4629,10 @@ fn initializerItem(p: *Parser, il: *InitList, init_qt: QualType, l_brace: TokenI
         const first_tok = p.tok_i;
         if (p.eatToken(.l_brace)) |inner_l_brace| {
             if (try p.findBracedInitializer(il, init_qt, first_tok, &index_list)) |item| {
-                if (item.il.tok != 0 and !init_qt.isInvalid()) {
+                const prev_tok = item.il.firstTok();
+                if (prev_tok != 0 and !init_qt.isInvalid()) {
                     try p.err(first_tok, .initializer_overrides, .{});
-                    try p.err(item.il.tok, .previous_initializer, .{});
+                    try p.err(prev_tok, .previous_initializer, .{});
                     item.il.deinit(gpa);
                     item.il.* = .empty;
                 }
@@ -4673,23 +4674,30 @@ fn initializerItem(p: *Parser, il: *InitList, init_qt: QualType, l_brace: TokenI
 }
 
 fn setInitializer(p: *Parser, il: *InitList, init_qt: QualType, tok: TokenIndex, res: Result) !void {
+    assert(tok != 0);
     var copy = res;
 
     const arr = try p.coerceArrayInit(copy, tok, init_qt);
     if (!arr) try p.coerceInit(&copy, tok, init_qt);
-    if (il.tok != 0 and !init_qt.isInvalid()) {
+    const prev_tok = il.firstTok();
+    if (prev_tok != 0 and !init_qt.isInvalid()) {
         try p.err(tok, .initializer_overrides, .{});
-        try p.err(il.tok, .previous_initializer, .{});
+        try p.err(prev_tok, .previous_initializer, .{});
+    }
+    if (il.list.items.len != 0) {
+        il.deinit(p.comp.gpa);
+        il.* = .empty;
     }
     il.node = .pack(copy.node);
     il.tok = tok;
+    assert(il.list.items.len == 0);
 }
 
 /// designation : designator+ '='?
 /// designator
 ///  : '[' integerConstExpr ']'
 ///  | '.' identifier
-fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexList) !bool {
+fn designation(p: *Parser, init_qt: QualType, index_list: *IndexList) !bool {
     switch (p.tok_ids[p.tok_i]) {
         .l_bracket, .period => index_list.items.len = 0,
         else => return false,
@@ -4697,7 +4705,6 @@ fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexL
     const gpa = p.comp.gpa;
 
     var cur_qt = init_qt;
-    var cur_il = il;
     while (true) {
         if (p.eatToken(.l_bracket)) |l_bracket| {
             const array_ty = cur_qt.get(p.comp, .array) orelse {
@@ -4728,7 +4735,6 @@ fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexL
             }
 
             try index_list.append(gpa, index_int);
-            cur_il = try cur_il.find(gpa, index_int);
             cur_qt = array_ty.elem;
         } else if (p.eatToken(.period)) |period| {
             const field_tok = try p.expectIdentifier();
@@ -4751,7 +4757,6 @@ fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexL
                         continue;
                     }
                     try index_list.append(gpa, field_index);
-                    cur_il = try il.find(gpa, field_index);
                     record_ty = field_record_ty;
                     field_index = 0;
                     continue;
@@ -4759,7 +4764,6 @@ fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexL
                 if (field.name == target_name) {
                     cur_qt = field.qt;
                     try index_list.append(gpa, field_index);
-                    cur_il = try cur_il.find(gpa, field_index);
                     break;
                 }
                 field_index += 1;
@@ -4950,14 +4954,13 @@ fn findScalarInitializer(
                 return true;
             }
 
-            if (il.node != .null or il.list.items.len > 1 or
-                (il.list.items.len == 1 and il.list.items[0].index != index))
-            {
+            if (il.node != .null or index >= union_ty.fields.len) {
                 if (!warned_excess.*) try p.err(first_tok, .excess_union_init, .{});
                 warned_excess.* = true;
                 return true;
             }
 
+            try p.overrideUnionInit(il, index, first_tok);
             const field = union_ty.fields[@intCast(index)];
             const field_il = try il.find(gpa, index);
             if (try p.setInitializerIfEqual(field_il, field.qt, first_tok, res) or
@@ -4971,18 +4974,38 @@ fn findScalarInitializer(
                     index_list_top + 1,
                 ))
             {
-                const new_index = index + 1;
-                index_list.items[index_list_top] = new_index;
+                index_list.items[index_list_top] = union_ty.fields.len;
                 index_list.items.len = index_list_top + 1;
+                return true;
             }
 
-            return true;
+            return false;
         },
         else => {
             try p.setInitializer(il, qt, first_tok, res);
             return true;
         },
     }
+}
+
+/// Clears any previously initialized union member when designating a different member,
+/// preserving the invariant that a union InitList tracks at most one active member.
+fn overrideUnionInit(p: *Parser, il: *InitList, index: u64, tok: TokenIndex) Error!void {
+    assert(il.node == .null);
+    assert(il.list.items.len <= 1);
+    if (il.list.items.len == 0) return;
+
+    const active = &il.list.items[0];
+    if (active.index == index) return;
+
+    const prev_tok = active.list.firstTok();
+    if (prev_tok != 0) {
+        try p.err(tok, .initializer_overrides, .{});
+        try p.err(prev_tok, .previous_initializer, .{});
+    }
+    active.list.deinit(p.comp.gpa);
+    il.list.clearRetainingCapacity();
+    assert(il.list.items.len == 0);
 }
 
 fn setInitializerIfEqual(p: *Parser, il: *InitList, init_qt: QualType, tok: TokenIndex, res: Result) !bool {
@@ -4993,6 +5016,48 @@ fn setInitializerIfEqual(p: *Parser, il: *InitList, init_qt: QualType, tok: Toke
 
 const InitItem = struct { il: *InitList, qt: QualType };
 
+const InitSubobject = union(enum) {
+    slot: struct {
+        elem_qt: QualType,
+        max_len: u64,
+        is_union: bool,
+    },
+    out_of_bounds,
+    scalar,
+};
+
+fn initSubobject(p: *const Parser, qt: QualType, index: u64) InitSubobject {
+    assert(!qt.isInvalid());
+    const base_type = qt.base(p.comp).type;
+    const max_len: u64 = switch (base_type) {
+        .complex => 2,
+        .vector => |vector_ty| vector_ty.len,
+        .array => |array_ty| switch (array_ty.len) {
+            .fixed, .static => |len| len,
+            else => std.math.maxInt(u64),
+        },
+        .@"struct", .@"union" => |record_ty| record_ty.fields.len,
+        else => return .scalar,
+    };
+    if (index >= max_len) return .out_of_bounds;
+    assert(index < max_len);
+
+    const elem_qt = switch (base_type) {
+        .complex => |complex_ty| complex_ty,
+        .vector => |vector_ty| vector_ty.elem,
+        .array => |array_ty| array_ty.elem,
+        .@"struct", .@"union" => |record_ty| record_ty.fields[@intCast(index)].qt,
+        else => unreachable,
+    };
+    return .{ .slot = .{
+        .elem_qt = elem_qt,
+        .max_len = max_len,
+        .is_union = base_type == .@"union",
+    } };
+}
+
+/// Locate the target InitList and type for a braced initializer at `index_list`,
+/// advancing `index_list` to the next subobject position per C11 6.7.9p17-18.
 fn findBracedInitializer(
     p: *Parser,
     il: *InitList,
@@ -5000,73 +5065,49 @@ fn findBracedInitializer(
     first_tok: TokenIndex,
     index_list: *IndexList,
 ) Error!?InitItem {
+    assert(first_tok != 0);
     if (qt.isInvalid()) {
         if (il.node != .null) return .{ .il = il, .qt = qt };
         return null;
     }
     const gpa = p.comp.gpa;
     if (index_list.items.len == 0) try index_list.append(gpa, 0);
-    const index = index_list.items[0];
 
-    switch (qt.base(p.comp).type) {
-        .complex => |complex_ty| {
-            if (il.node != .null) return null;
+    var cur_il = il;
+    var cur_qt = qt;
+    // Deepest level that still has room after advancing (or 0 if all levels fill),
+    // which is where positional continuation resumes.
+    var advance_depth: usize = 0;
+    var advance_index: u64 = 0;
 
-            if (index < 2) {
-                index_list.items[0] = index + 1;
-                index_list.items.len = 1;
-                return .{ .il = try il.find(gpa, index), .qt = complex_ty };
-            }
-        },
-        .vector => |vector_ty| {
-            if (il.node != .null) return null;
+    for (index_list.items, 0..) |index, depth| {
+        const slot = switch (p.initSubobject(cur_qt, index)) {
+            .slot => |slot| slot,
+            .out_of_bounds => return null,
+            .scalar => {
+                assert(depth == 0);
+                try p.err(first_tok, .too_many_scalar_init_braces, .{});
+                if (cur_il.node == .null) return .{ .il = cur_il, .qt = cur_qt };
+                return null;
+            },
+        };
+        if (cur_il.node != .null) return null;
 
-            if (index < vector_ty.len) {
-                index_list.items[0] = index + 1;
-                index_list.items.len = 1;
-                return .{ .il = try il.find(gpa, index), .qt = vector_ty.elem };
-            }
-        },
-        .array => |array_ty| {
-            if (il.node != .null) return null;
+        if (slot.is_union) try p.overrideUnionInit(cur_il, index, first_tok);
+        cur_il = try cur_il.find(gpa, index);
+        cur_qt = slot.elem_qt;
 
-            const max_len = switch (array_ty.len) {
-                .fixed, .static => |len| len,
-                else => std.math.maxInt(u64),
-            };
-            if (index < max_len) {
-                index_list.items[0] = index + 1;
-                index_list.items.len = 1;
-                return .{ .il = try il.find(gpa, index), .qt = array_ty.elem };
-            }
-        },
-        .@"struct" => |struct_ty| {
-            if (il.node != .null) return null;
-
-            if (index < struct_ty.fields.len) {
-                index_list.items[0] = index + 1;
-                index_list.items.len = 1;
-                const field_qt = struct_ty.fields[@intCast(index)].qt;
-                return .{ .il = try il.find(gpa, index), .qt = field_qt };
-            }
-        },
-        .@"union" => |union_ty| {
-            if (il.node != .null) return null;
-            if (union_ty.fields.len == 0) return null;
-
-            if (index < union_ty.fields.len) {
-                index_list.items[0] = index + 1;
-                index_list.items.len = 1;
-                const field_qt = union_ty.fields[@intCast(index)].qt;
-                return .{ .il = try il.find(gpa, index), .qt = field_qt };
-            }
-        },
-        else => {
-            try p.err(first_tok, .too_many_scalar_init_braces, .{});
-            if (il.node == .null) return .{ .il = il, .qt = qt };
-        },
+        const next_index = if (slot.is_union) slot.max_len else index + 1;
+        if (depth == 0 or next_index < slot.max_len) {
+            advance_depth = depth;
+            advance_index = next_index;
+        }
     }
-    return null;
+
+    assert(advance_depth < index_list.items.len);
+    index_list.items[advance_depth] = advance_index;
+    index_list.items.len = advance_depth + 1;
+    return .{ .il = cur_il, .qt = cur_qt };
 }
 
 fn coerceArrayInit(p: *Parser, item: Result, tok: TokenIndex, target: QualType) !bool {
@@ -5344,6 +5385,7 @@ fn convertInitList(p: *Parser, il: InitList, init_qt: QualType) Error!Node.Index
                     .qt = init_qt,
                 } }), 0 }
             else blk: {
+                assert(il.list.items.len == 1);
                 const init = il.list.items[0];
                 const index: u32 = @truncate(init.index);
                 const field_qt = union_ty.fields[index].qt;

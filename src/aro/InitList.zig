@@ -2,6 +2,7 @@
 //! Used for detecting duplicate initializers.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Diagnostics = @import("Diagnostics.zig");
@@ -39,8 +40,24 @@ pub fn deinit(il: *InitList, gpa: Allocator) void {
     il.* = undefined;
 }
 
+/// Returns the earliest non-zero initializer token in `il` or its children, or 0 if empty.
+pub fn firstTok(il: *const InitList) TokenIndex {
+    if (il.node != .null) assert(il.tok != 0);
+    if (il.node != .null) assert(il.list.items.len == 0);
+    if (il.tok != 0) return il.tok;
+
+    var min_tok: ?TokenIndex = null;
+    for (il.list.items) |*item| {
+        const tok = item.list.firstTok();
+        if (tok == 0) continue;
+        min_tok = if (min_tok) |prev| @min(prev, tok) else tok;
+    }
+    return min_tok orelse 0;
+}
+
 /// Find item at index, create new if one does not exist.
 pub fn find(il: *InitList, gpa: Allocator, index: u64) !*InitList {
+    assert(il.node == .null);
     const items = il.list.items;
     var left: usize = 0;
     var right: usize = items.len;
@@ -103,4 +120,17 @@ test "basic usage" {
             item = try item.find(failing, i);
         }
     }
+
+    try testing.expectEqual(@as(TokenIndex, 0), il.firstTok());
+
+    // Out-of-order subobject writes must still report the earliest source token.
+    const leaf_later = try (try il.find(gpa, 0)).find(gpa, 0);
+    leaf_later.tok = 50;
+    const leaf_earlier = try (try il.find(gpa, 0)).find(gpa, 1);
+    leaf_earlier.tok = 42;
+    try testing.expectEqual(@as(TokenIndex, 42), il.firstTok());
+
+    // A non-zero token on the container itself precedes any child initializer tokens.
+    il.tok = 10;
+    try testing.expectEqual(@as(TokenIndex, 10), il.firstTok());
 }
