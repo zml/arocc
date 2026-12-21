@@ -2342,6 +2342,7 @@ fn collectMacroFuncArguments(
 
     // collect the arguments.
     var parens: u32 = 0;
+    var in_pragma = false;
     var args: MacroArguments = .empty;
     errdefer deinitMacroArguments(gpa, &args);
     var cur_argument: std.ArrayList(TokenWithExpansionLocs) = .empty;
@@ -2349,6 +2350,20 @@ fn collectMacroFuncArguments(
     while (true) {
         var tok = try nextBufToken(pp, opt_tokenizer, buf, start_idx, end_idx);
         tok.flags.is_macro_arg = true;
+        if (in_pragma and tok.id != .eof) {
+            if (tok.id == .nl) in_pragma = false;
+            const duped = try tok.dupe(gpa);
+            errdefer TokenWithExpansionLocs.free(duped.expansion_locs, gpa);
+            try cur_argument.append(gpa, duped);
+            continue;
+        }
+        if (tok.flags.pragma_directive) {
+            in_pragma = true;
+            const duped = try tok.dupe(gpa);
+            errdefer TokenWithExpansionLocs.free(duped.expansion_locs, gpa);
+            try cur_argument.append(gpa, duped);
+            continue;
+        }
         switch (tok.id) {
             .comma => {
                 if (parens == 0) {
@@ -2465,6 +2480,12 @@ fn expandMacroExhaustive(
         var idx: usize = start_idx + advance_index;
         while (idx < moving_end_idx) {
             const macro_tok = buf.items[idx];
+            if (macro_tok.flags.pragma_directive) {
+                idx += 1;
+                while (idx < moving_end_idx and buf.items[idx].id != .nl) : (idx += 1) {}
+                if (idx < moving_end_idx) idx += 1;
+                continue;
+            }
             if (macro_tok.id == .keyword_defined and eval_ctx == .expr) {
                 idx += 1;
                 var it = TokenIterator.init(buf.items[idx..moving_end_idx]);
